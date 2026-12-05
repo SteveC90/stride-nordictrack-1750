@@ -1,0 +1,2 @@
+package:com.ifit.launcher
+package:com.ifit.standalone

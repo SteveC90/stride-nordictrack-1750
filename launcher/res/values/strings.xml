@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="usb_grant_desc">Auto-confirms the single USB permission dialog STRIDE needs to reach the treadmill control board on boot. Acts only on that one dialog (SystemUI, message naming STRIDE and the USB device); it does not read or touch anything else.</string>
+</resources>

@@ -1,0 +1,646 @@
+package dev.stride.hud
+
+import android.os.SystemClock
+
+/**
+ * The coach: decides when something is worth a sentence, and writes it.
+ *
+ * It sees the session at 5 Hz, so it knows precisely when a kilometre was
+ * crossed or a pace started sagging. Everything it says is built here, on the
+ * console, from the frame that caused it — there is no network in this, and
+ * nothing to wait for.
+ *
+ * Consequences worth keeping:
+ *
+ * * **Rate limiting lives here**, so the reactive lines cannot become a
+ *   drumbeat however the walk goes.
+ * * **Every line has a spoken form.** [Local.clip] names a recording in the
+ *   APK that says the short version out loud — see CoachVoice.
+ * * **Nothing here touches the belt.** A moment is an observation. The user
+ *   changes the pace, always.
+ */
+class Coach {
+
+    companion object {
+        /** Never two lines closer together than this, whatever fires. */
+        const val MIN_GAP_MS = 90_000L
+
+        /** A segment change may interrupt almost anything — see allowed(). */
+        const val SEGMENT_GAP_MS = 15_000L
+
+        /**
+         * How far ahead of a segment change to speak.
+         *
+         * The coach used to fire *on* the change, which put the line behind the
+         * event: by the time the sentence had been read or heard, "descent
+         * coming up" arrived while already descending.
+         *
+         * Fifteen seconds puts the words in front of the ground. It is also
+         * long enough that the line can say what is about to happen rather than
+         * narrating what just did.
+         */
+        const val LOOKAHEAD_S = 15.0
+
+        /**
+         * Below this, a walk gets no closing line.
+         *
+         * A rule that came from the belt: stopping a walk four minutes in gave a
+         * summary that had nothing to sum up. A walk that short is an
+         * interruption, not a session, and a coach reflecting on it sounds like
+         * it was not paying attention.
+         */
+        const val SUMMARY_MIN_MS = 4 * 60_000L + 30_000L
+
+        /**
+         * How far through a plan to write the closing line.
+         *
+         * Not at the end: the summary appears the instant the belt stops, and
+         * by then the frame worth describing has gone. At 98% everything worth
+         * saying is known — the distance, the pace held, the climb.
+         */
+        const val SUMMARY_AT = 0.98
+
+        /** Say something if nothing else has come up for this long. */
+        const val CHECKIN_MS = 5 * 60_000L
+
+        /** How long a sagging pace must persist before it is worth mentioning. */
+        const val DROP_HOLD_MS = 45_000L
+        const val DROP_RATIO = 0.82
+
+        /** How long a pace must hold to count as having found a rhythm. */
+        const val STEADY_HOLD_MS = 3 * 60_000L
+        const val STEADY_BAND_KPH = 0.35
+
+        /** Per-kind cooldowns, so the reactive lines cannot become a drumbeat. */
+        const val DROP_GAP_MS = 5 * 60_000L
+        const val STEADY_GAP_MS = 8 * 60_000L
+
+        /**
+         * Effort, measured against the walk rather than against a chart.
+         *
+         * The console does not know his age, his maximum, or his zones, and
+         * inventing them from a birthday would be worse than not having them —
+         * a number dressed up as physiology. What it does know is what his
+         * heart has been doing *for the last few minutes*, so that is the
+         * reference: twelve beats clear of the session's own average, held,
+         * means the work has genuinely got harder, whoever he is.
+         *
+         * Deliberately not a warning. A pulse that climbs on a hill is the
+         * system working, not a fault, and the coach's job here is to notice
+         * effort and say something useful about breathing and rhythm — never
+         * to diagnose, alarm, or tell anyone to stop.
+         */
+        const val HR_RISE_BPM = 12
+        const val HR_SETTLE_BPM = 5
+        const val HR_HOLD_MS = 45_000L
+        const val HR_GAP_MS = 6 * 60_000L
+
+        /**
+         * How long before a session average is worth comparing against.
+         *
+         * Early on the average is two minutes of warm-up, so everything looks
+         * like a climb against it. It has to have seen the walk before it can
+         * describe a departure from it.
+         */
+        const val HR_SETTLED_AFTER_S = 240.0
+
+        /**
+         * Heart-rate zones, as a share of maximum.
+         *
+         * The five everybody uses, and they only exist when the walker has
+         * given an age — see Settings.Person.age. Everything below is a
+         * fraction of `220 - age`, which is a population average with about
+         * ±10-12 bpm of spread between two people of the same age. That is
+         * wide enough that the coach must never read a zone number out as if
+         * it were measured: it says "easy aerobic" and "working hard", not
+         * "zone 2" and "78% of max". The boundaries are for deciding *whether
+         * to speak*, not for reciting.
+         */
+        const val Z1_TOP = 0.60   // recovery, barely working
+        const val Z2_TOP = 0.70   // easy aerobic — where a walk wants to live
+        const val Z3_TOP = 0.80   // steady
+        const val Z4_TOP = 0.90   // threshold; above this is Z5
+
+        /**
+         * The band a walk is aiming for, and how long it has to sit outside it
+         * before that is worth a word.
+         *
+         * Z2 and Z3 — easy aerobic through steady. Below Z2 the walk is not
+         * really doing anything, above Z3 it has stopped being a walk. Both
+         * edges are held for a good while before the coach says so, because a
+         * heart rate crosses a line constantly and a coach that reacts to every
+         * crossing is a nag.
+         */
+        const val ZONE_FLOOR = Z1_TOP
+        const val ZONE_CEIL = Z3_TOP
+        const val ZONE_HOLD_MS = 60_000L
+        const val ZONE_GAP_MS = 5 * 60_000L
+
+        /**
+         * How much pace to suggest when the heart rate wants moving.
+         *
+         * Deliberately a nudge and not a calculation. Turning "your heart rate
+         * is 8 bpm low" into a speed needs a model of *this* walker's response
+         * on *this* gradient, and the console has no such thing — inventing one
+         * would be exactly the number-dressed-up-as-physiology this file has
+         * argued against from the start. Half a km/h is a change a walker can
+         * feel and undo, and the coach can suggest it again in five minutes if
+         * it was not enough.
+         */
+        const val ZONE_NUDGE_KPH = 0.5
+
+        /**
+         * Zone names, in the coach's own register rather than the textbook's.
+         *
+         * Index is the zone, 1-5. These are what gets spoken; the numbers stay
+         * behind the curtain — see [Z1_TOP].
+         */
+        val ZONE_WORDS = arrayOf(
+            "", "barely ticking over", "easy aerobic", "steady",
+            "working hard", "flat out",
+        )
+
+        /**
+         * Distance marks: the first at half a unit — a short walk deserves one
+         * — then every kilometre, or every mile for somebody who thinks in them.
+         */
+        const val KM_M = 1000.0
+        const val MI_M = 1609.344
+
+        /** How many of each the voice can count to — see stride/voice/make-voice.ps1. */
+        const val KM_CLIPS = 42
+        const val MI_CLIPS = 26
+    }
+
+    /** A moment worth a sentence. [kind] picks the wording, [detail] is for the log. */
+    data class Moment(val kind: String, val detail: String)
+
+    /**
+     * A line to show, the moment it belongs to, and the clip that says it.
+     *
+     * The kind matters on the way out: "summary" is held for the summary screen
+     * rather than shown over the walk. [clip] is empty when there is no
+     * recording for it — a distance past what the voice can count to.
+     */
+    data class Local(val kind: String, val text: String, val clip: String)
+
+    /** Multiplies every gap below. Set from Settings: sparing is 2, chatty 0.6. */
+    @Volatile var gapScale = 1.0
+
+    /** Whether distance marks are announced at all. */
+    @Volatile var milestones = true
+
+    // Poll-thread state.
+    private var lastSession = Session.WELCOME
+    private var lastSpokeAt = 0L
+    /** The next distance mark, in metres; 0 until the first frame says which units. */
+    private var nextMark = 0.0
+    /** The mark just passed, in words and as a clip. */
+    private var markText = ""
+    private var markClip = ""
+    private var pausedAt = 0L
+    private val kindLastAt = HashMap<String, Long>()
+
+    private var lastSegment = 0
+    /** Which segment we have already warned *from*, so it happens once. */
+    private var warnedFor = 0
+    /** The briefing is offered once per walk, at the top. */
+    private var openingSent = false
+
+    /**
+     * Which zone a share of maximum falls in, 1-5.
+     *
+     * Indexes [ZONE_WORDS], and the word is the part anyone hears — see
+     * [Z1_TOP] for why the number stays out of the coach's mouth.
+     */
+    private fun zoneOf(share: Double): Int = when {
+        share < Z1_TOP -> 1
+        share < Z2_TOP -> 2
+        share < Z3_TOP -> 3
+        share < Z4_TOP -> 4
+        else -> 5
+    }
+
+    /** The closing line is asked for once per walk. */
+    private var summarySent = false
+    private var dropSince = 0L
+    private var steadySince = 0L
+    private var steadyRef = 0.0
+
+    /** Effort state — see HR_RISE_BPM. [hrElevated] survives a strap dropping
+     *  out, because a lost signal is not the same as a heart rate coming down. */
+    private var hrHighSince = 0L
+    private var hrBackSince = 0L
+    private var hrElevated = false
+
+    /** Zone state — how long the heart rate has been under or over the band
+     *  the walk is aiming for. Only ever set when an age is known. */
+    private var zoneLowSince = 0L
+    private var zoneHighSince = 0L
+
+    /** How many of each kind have fired this walk, so a line that has to be
+     *  used twice is not the same sentence twice. */
+    private val kindCount = HashMap<String, Int>()
+
+    /** A fresh workout forgets everything — marks, cooldowns, and what was said. */
+    private fun reset() {
+        lastSpokeAt = 0L
+        nextMark = 0.0
+        pausedAt = 0L
+        kindLastAt.clear()
+        lastSegment = 0
+        dropSince = 0L
+        steadySince = 0L
+        steadyRef = 0.0
+        hrHighSince = 0L
+        hrBackSince = 0L
+        hrElevated = false
+        zoneLowSince = 0L
+        zoneHighSince = 0L
+        kindCount.clear()
+        openingSent = false
+        summarySent = false
+    }
+
+    /**
+     * Look at one frame and decide whether to speak.
+     *
+     * Ordered by priority: a phase change or a kilometre always beats a
+     * reactive observation, which always beats a check-in. Only one moment
+     * leaves per frame.
+     *
+     * @param metric whether distance is marked in kilometres or in miles
+     */
+    fun observe(s: Snapshot, metric: Boolean): Local? {
+        val now = SystemClock.elapsedRealtime()
+        val was = lastSession
+        lastSession = s.session
+
+        if (s.session == Session.WELCOME) {
+            if (was != Session.WELCOME) reset()
+            return null
+        }
+        // A new workout starts at WARMUP straight from WELCOME or SUMMARY.
+        if (s.session == Session.WARMUP && (was == Session.WELCOME || was == Session.SUMMARY)) {
+            reset()
+        }
+        if (was == Session.ACTIVE && s.session == Session.PAUSED) pausedAt = now
+
+        // The safety key being out is not a coaching moment. Say nothing.
+        if (s.dmk) return null
+
+        val moment = detect(s, was, now, metric) ?: return null
+        if (!allowed(moment.kind, now)) return null
+
+        lastSpokeAt = now
+        kindLastAt[moment.kind] = now
+        kindCount[moment.kind] = (kindCount[moment.kind] ?: 0) + 1
+        return Local(moment.kind, canned(moment.kind, s), clipFor(moment.kind, s))
+    }
+
+    /** The recording that says [kind] out loud. */
+    private fun clipFor(kind: String, s: Snapshot): String = when (kind) {
+        "milestone" -> markClip
+        "segment" -> when {
+            s.nextIncline > s.targetIncline + 0.4 -> "c_segment_up"
+            s.nextIncline < s.targetIncline - 0.4 -> "c_segment_down"
+            else -> "c_segment_flat"
+        }
+        else -> "c_$kind"
+    }
+
+    private fun detect(s: Snapshot, was: Int, now: Long, metric: Boolean): Moment? {
+        // --- the briefing -----------------------------------------------------
+        //
+        // Said once, at the top, before anything has happened. A walk used to
+        // begin in silence and the first word came only when the warm-up ended,
+        // by which point you are already walking and the shape of the thing is
+        // a surprise you discover a hill at a time.
+        //
+        // Not a summary of numbers — those are on the screen. It is the one
+        // moment where the coach knows something you do not: what is coming.
+        if (!openingSent && s.session != Session.WELCOME && s.plan.isNotEmpty()) {
+            openingSent = true
+            return Moment("opening", "\"${s.plan}\" is starting")
+        }
+
+        // --- phase changes: things that just happened, worth marking ---------
+        if (was == Session.WARMUP && s.session == Session.ACTIVE) {
+            return Moment("warmup_done", "the warm-up is over and the workout proper has started")
+        }
+        if (was != Session.COOLDOWN && s.session == Session.COOLDOWN) {
+            return Moment("cooldown", "he has ended the workout and the belt is easing down")
+        }
+        if (was == Session.PAUSED && s.session == Session.ACTIVE) {
+            val held = (now - pausedAt) / 1000
+            // A ten-second breather does not need commentary.
+            if (pausedAt > 0L && held >= 30) {
+                return Moment("resumed", "he paused for ${held}s and has just started moving again")
+            }
+        }
+
+        if (s.session != Session.ACTIVE) return null
+
+        // The closing line, asked for early so it is there when the summary is.
+        if (!summarySent && s.segments > 0 && s.planTotalSec > 0 &&
+            s.elapsed * 1000 >= SUMMARY_MIN_MS &&
+            s.planElapsed >= s.planTotalSec * SUMMARY_AT) {
+            summarySent = true
+            return Moment("summary", "the workout is about to finish")
+        }
+
+        // A guided walk changing segment is the strongest moment there is — the
+        // ground is about to change under him and he should hear why. Said
+        // *before* it happens, not after: see LOOKAHEAD_S.
+        if (s.segments > 0 && s.segment != lastSegment) {
+            lastSegment = s.segment
+            warnedFor = 0            // the warning belongs to the segment ahead
+        }
+
+        // Not on a training run: its stretches change pace, not ground, the
+        // screen already says what is next, and "it settles at about 1%" every
+        // ninety seconds of an interval session is noise.
+        if (s.segments > 0 && !s.train && s.nextLabel.isNotEmpty() &&
+            s.segmentLeft in 0.0..LOOKAHEAD_S && warnedFor != s.segment) {
+            warnedFor = s.segment
+            return Moment("segment",
+                "\"${s.nextLabel}\" in ${s.segmentLeft.toInt()}s, " +
+                "${"%.1f".format(s.nextIncline)}%")
+        }
+
+        // --- distance: the backbone -----------------------------------------
+        val unit = if (metric) KM_M else MI_M
+        if (nextMark <= 0.0) nextMark = unit / 2
+        if (s.distance >= nextMark) {
+            val reached = nextMark
+            nextMark = if (reached < unit) unit else reached + unit
+            // Switched off, the marks still go by: turning them back on
+            // mid-walk should announce the next one, not every one so far.
+            if (milestones) {
+                val n = Math.round(reached / unit).toInt()
+                val half = reached < unit
+                markText = when {
+                    half -> if (metric) "500 m" else "Half a mile"
+                    metric -> "$n km"
+                    else -> if (n == 1) "1 mile" else "$n miles"
+                }
+                markClip = when {
+                    half -> if (metric) "m_half_km" else "m_half_mi"
+                    metric -> if (n <= KM_CLIPS) "km_$n" else ""
+                    else -> if (n <= MI_CLIPS) "mi_$n" else ""
+                }
+                return Moment("milestone", "passed $markText")
+            }
+        }
+
+        // --- reactive: only once the belt is genuinely at pace ---------------
+        val moving = s.speed > 0.5 && s.ramping.isEmpty()
+
+        if (moving && s.avgSpeed > 1.0) {
+            if (s.speed < s.avgSpeed * DROP_RATIO) {
+                if (dropSince == 0L) dropSince = now
+                if (now - dropSince >= DROP_HOLD_MS) {
+                    dropSince = 0L
+                    return Moment("pace_drop", "pace below the session average for a while")
+                }
+            } else {
+                dropSince = 0L
+            }
+        } else {
+            dropSince = 0L
+        }
+
+        if (moving) {
+            if (steadySince == 0L || Math.abs(s.speed - steadyRef) > STEADY_BAND_KPH) {
+                steadyRef = s.speed
+                steadySince = now
+            } else if (now - steadySince >= STEADY_HOLD_MS) {
+                steadySince = now
+                return Moment("steady", "the same pace held for minutes")
+            }
+        } else {
+            steadySince = 0L
+        }
+
+        // --- zones: effort against the walker, not against the walk ----------
+        //
+        // The session-average test below is good at "harder than you have been"
+        // and blind to "you have been taking it easy for twenty minutes" — a
+        // walk that never troubles the heart is perfectly steady, and reads as
+        // fine. An age turns the pulse into a fraction of a maximum, which is
+        // the only way the console can tell those two apart.
+        //
+        // Both edges are worth saying and they are not symmetrical. Under the
+        // floor is an invitation and comes with a pace to try. Over the ceiling
+        // is about form first — stride, breathing — and pace second, because
+        // "slow down" is the advice a walker has already thought of.
+        if (moving && s.pulse > 0 && s.hrMax > 0 && s.elapsed >= HR_SETTLED_AFTER_S) {
+            val share = s.pulse.toDouble() / s.hrMax
+            val zone = zoneOf(share)
+
+            if (share < ZONE_FLOOR) {
+                zoneHighSince = 0L
+                if (zoneLowSince == 0L) zoneLowSince = now
+                if (now - zoneLowSince >= ZONE_HOLD_MS) {
+                    zoneLowSince = 0L
+                    return Moment("zone_low",
+                        "${s.pulse} bpm, ${ZONE_WORDS[zone]}, under the band for a minute")
+                }
+            } else if (share > ZONE_CEIL) {
+                zoneLowSince = 0L
+                if (zoneHighSince == 0L) zoneHighSince = now
+                if (now - zoneHighSince >= ZONE_HOLD_MS) {
+                    zoneHighSince = 0L
+                    return Moment("zone_high",
+                        "${s.pulse} bpm, ${ZONE_WORDS[zone]}, over the band for a minute")
+                }
+            } else {
+                zoneLowSince = 0L
+                zoneHighSince = 0L
+            }
+        } else {
+            zoneLowSince = 0L
+            zoneHighSince = 0L
+        }
+
+        // --- effort: the one thing the belt cannot see -----------------------
+        //
+        // Speed and incline say what the treadmill is doing. Only the strap
+        // says what it is costing, and the gap between those two is the most
+        // useful thing the coach has ever been handed: the same hill on a
+        // tired day is a different walk, and until now nothing on this console
+        // could tell the difference.
+        //
+        // This runs whether or not an age is known, and is the *whole* of the
+        // heart-rate coaching when it is not: a walker who never gives one is
+        // still told when the work has got harder, measured against their own
+        // walk. Nobody has to tell a treadmill their age to be coached by it.
+        if (moving && s.pulse > 0 && s.avgPulse > 0 && s.elapsed >= HR_SETTLED_AFTER_S) {
+            val above = s.pulse - s.avgPulse
+
+            if (!hrElevated) {
+                if (above >= HR_RISE_BPM) {
+                    if (hrHighSince == 0L) hrHighSince = now
+                    if (now - hrHighSince >= HR_HOLD_MS) {
+                        hrHighSince = 0L
+                        hrElevated = true
+                        hrBackSince = 0L
+                        return Moment("hr_climb",
+                            "${s.pulse} bpm, $above above the session average of ${s.avgPulse}")
+                    }
+                } else {
+                    hrHighSince = 0L
+                }
+            } else {
+                if (above <= HR_SETTLE_BPM) {
+                    if (hrBackSince == 0L) hrBackSince = now
+                    if (now - hrBackSince >= HR_HOLD_MS) {
+                        hrBackSince = 0L
+                        hrElevated = false
+                        return Moment("hr_settled",
+                            "back to ${s.pulse} bpm, level with the session average")
+                    }
+                } else {
+                    hrBackSince = 0L
+                }
+            }
+        } else {
+            // No reading, or too early to have an average worth comparing to.
+            // The timers stop; whether he is elevated is not something a lost
+            // signal gets to answer.
+            hrHighSince = 0L
+            hrBackSince = 0L
+        }
+
+        // --- nothing has happened for a while --------------------------------
+        if (lastSpokeAt > 0L && now - lastSpokeAt >= CHECKIN_MS * gapScale) {
+            return Moment("checkin", "nothing in particular has happened")
+        }
+        return null
+    }
+
+    /** The floor between lines, plus the per-kind cooldowns. */
+    private fun allowed(kind: String, now: Long): Boolean {
+        // A segment change gets a much shorter floor than everything else. On
+        // the first real guided walk a 500 m marker landed three seconds before
+        // "Hill one" began, and the floor suppressed the hill — the coach
+        // announced a distance marker and said nothing about the ground about
+        // to change underfoot. Those are not the same class of event.
+        val floor = if (kind == "segment") SEGMENT_GAP_MS else MIN_GAP_MS
+        if (lastSpokeAt > 0L && now - lastSpokeAt < floor * gapScale) return false
+        val gap = when (kind) {
+            "pace_drop" -> DROP_GAP_MS
+            "steady" -> STEADY_GAP_MS
+            "hr_climb", "hr_settled" -> HR_GAP_MS
+            "zone_low", "zone_high" -> ZONE_GAP_MS
+            else -> 0L
+        }
+        val last = kindLastAt[kind] ?: return true
+        return now - last >= gap * gapScale
+    }
+
+    /**
+     * The plain form of each line, for a moment whose frame has nothing more
+     * specific to offer. [canned] is the one that gets shown, and says more.
+     */
+    fun fallback(kind: String): String = when (kind) {
+        "warmup_done" -> "Warm-up done. Settle into a pace that feels easy."
+        "milestone" -> "Another one down. Keep it steady."
+        "cooldown" -> "Easing down now. Good work."
+        "opening" -> "Right — let's get into it. Settle in and warm those legs."
+        "segment" -> "New stretch coming up."
+        "resumed" -> "Back on it."
+        "pace_drop" -> "Pace has eased off a little."
+        "steady" -> "Nice rhythm — that pace is holding well."
+        "hr_climb" -> "Effort is up. Breathe into it and keep the rhythm."
+        "hr_settled" -> "That has come back down. Nicely recovered."
+        "zone_low" -> "Heart rate is easing off. A touch more pace if you have it."
+        "zone_high" -> "Long stride, long breaths. Let that come down a little."
+        "summary" -> "That is another one done."
+        else -> "Still going. That is the whole job."
+    }
+
+    /**
+     * The line for a moment, built from the frame that caused it.
+     *
+     * Three "New stretch coming up" in one walk is what prompted this. Every
+     * one of them was correct and none of them was worth reading, and worse,
+     * they were *identical* — the same seven words, so the third one read as a
+     * console that had stopped paying attention.
+     *
+     * The console is not short of things to say here. It knows the gradient it
+     * is about to drive the deck to, how far off that is, how far he has come
+     * and how long he has been going — and a flat sentence with a real number
+     * in it beats a warm one with nothing.
+     *
+     * [n] rotates the wording for the kinds that can fire repeatedly, so a long
+     * walk does not become a loop.
+     */
+    /**
+     * The closing line, from the figures the workout actually ended on.
+     *
+     * [observe] decides a workout deserves one at 98% of the plan, and the
+     * numbers of that moment are not the numbers of the summary: on 2026-11-17
+     * the line said 3.48 km above a tile reading 3,538 m. The decision stays
+     * where it is; the sentence is written again when the workout ends.
+     */
+    fun closing(distanceM: Double, elapsedSec: Double, metric: Boolean): String =
+        "${Training.fmtDist(distanceM, metric, true)}, " +
+        "${Math.round(elapsedSec / 60)} minutes. That is another one done."
+
+    private fun canned(kind: String, s: Snapshot): String {
+        val n = kindCount[kind] ?: 1
+        // 6.0 reads as "6", 6.5 stays "6.5". A hill is not a measurement.
+        fun pct(v: Double) = "%.1f".format(v).removeSuffix(".0")
+        return when (kind) {
+            "segment" -> {
+                val where = "In about ${s.segmentLeft.toInt()} seconds"
+                when {
+                    s.nextIncline > s.targetIncline + 0.4 ->
+                        "$where the ground rises to ${pct(s.nextIncline)}%. " +
+                        "Shorten the stride and stay tall."
+                    s.nextIncline < s.targetIncline - 0.4 ->
+                        "$where it drops to ${pct(s.nextIncline)}%. " +
+                        "Let the legs turn over — don't chase it."
+                    else ->
+                        "$where it settles at about ${pct(s.nextIncline)}%. " +
+                        "Hold what you have."
+                }
+            }
+            "milestone" -> {
+                if (n % 2 == 1) "$markText, ${Math.round(s.elapsed / 60)} minutes. Keep it steady."
+                else "$markText down. That pace is doing the work."
+            }
+            "steady" -> "${"%.1f".format(s.speed)} km/h, held for minutes. " +
+                        "That is the rhythm — stay in it."
+            "pace_drop" -> "Sitting a little under your average of " +
+                           "${"%.1f".format(s.avgSpeed)}. No need to chase it."
+            "hr_climb" -> if (n % 2 == 1)
+                "${s.pulse} bpm, up from ${s.avgPulse} today. Breathe steady — " +
+                "you are doing the work now."
+            else
+                "Heart rate is up around ${s.pulse}. Long breaths, same rhythm."
+            "hr_settled" -> "Back to ${s.pulse} bpm. That recovered well while still moving."
+            // The pair carry the suggested pace too: a nudge without a number
+            // is the half of the advice that is no use.
+            "zone_low" -> "${s.pulse} bpm — easy going. Try " +
+                "${"%.1f".format(s.speed + ZONE_NUDGE_KPH)} if you have it in you."
+            "zone_high" -> "${s.pulse} bpm. Lengthen the stride, breathe long — " +
+                "and ease to ${"%.1f".format((s.speed - ZONE_NUDGE_KPH).coerceAtLeast(0.0))} " +
+                "if it stays up."
+            "checkin" -> {
+                val mins = Math.round(s.elapsed / 60)
+                if (n % 2 == 1) "$mins minutes in, ${s.distance.toInt()} metres done."
+                else "Still going at $mins minutes. That is the whole job."
+            }
+            "warmup_done" ->
+                if (s.segments > 0) "Warm-up done — ${s.segments} stretches ahead. " +
+                                    "Settle into a pace that feels easy."
+                else fallback(kind)
+            "cooldown" -> "Easing down from ${"%.1f".format(s.avgSpeed)} average. Good work."
+            "summary" -> "${"%.2f".format(s.distance / 1000)} km, " +
+                         "${Math.round(s.elapsed / 60)} minutes. That is another one done."
+            else -> fallback(kind)
+        }
+    }
+}

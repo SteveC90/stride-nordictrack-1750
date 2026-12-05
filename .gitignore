@@ -1,0 +1,19 @@
+# Build output
+build/
+*.apk
+*.idsig
+
+# Local machine config and signing keys (launcher/treadmill.keystore is tracked on purpose — see launcher/.gitignore)
+local.properties
+*.jks
+*.p12
+
+# Console backup APKs (large, iFit's own software)
+console-backup/apks/
+
+# Editors / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db

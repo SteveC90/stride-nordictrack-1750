@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Config for UsbGrantService. Scoped as tightly as the framework allows:
+  * packageNames restricts every delivered event to SystemUI, so the service
+    is never even woken for any other app's windows.
+  * flagReportViewIds is required for findAccessibilityNodeInfosByViewId() to
+    return the dialog's OK button (android:id/button1); without it view ids are
+    masked and the id lookup comes back empty.
+  The service itself then additionally checks the dialog text before it acts.
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagReportViewIds"
+    android:canRetrieveWindowContent="true"
+    android:packageNames="com.android.systemui"
+    android:notificationTimeout="50"
+    android:description="@string/usb_grant_desc" />
